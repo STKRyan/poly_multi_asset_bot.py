@@ -50,6 +50,129 @@ def send(text, embed=None):
     except Exception as e: print(f"Discord send failed: {type(e).__name__}: {e}"); return False
 
 
+
+def state_get(c, key, default=""):
+    row=c.execute("SELECT value FROM bot_state WHERE key=?",(key,)).fetchone()
+    return row["value"] if row else default
+
+
+def state_set(c, key, value):
+    c.execute("INSERT INTO bot_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,str(value)))
+    c.commit()
+
+
+def send_dashboard(c, embed):
+    """Keep one live Discord dashboard message instead of spamming a new post each scan."""
+    if not WEBHOOK.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+        print("Discord webhook missing or invalid; dashboard not sent."); return False
+    message_id=state_get(c,"discord_dashboard_message_id","")
+    payload={"content":"","embeds":[embed],"allowed_mentions":{"parse":[]}}
+    try:
+        if message_id:
+            r=S.patch(f"{WEBHOOK}/messages/{message_id}",json=payload,timeout=12)
+            if r.status_code==404:
+                state_set(c,"discord_dashboard_message_id","")
+            else:
+                r.raise_for_status()
+                return True
+        r=S.post(WEBHOOK,params={"wait":"true"},json=payload,timeout=12)
+        r.raise_for_status()
+        message=r.json()
+        if message.get("id"): state_set(c,"discord_dashboard_message_id",message["id"])
+        return True
+    except Exception as e:
+        print(f"Discord dashboard update failed: {type(e).__name__}: {e}"); return False
+
+
+def snipe_meter(c, asset, tf, side, confidence):
+    key=f"snipe:{asset}:{tf}:{side}"
+    previous=float(state_get(c,key,"0") or 0)
+    delta=confidence-previous
+    arrow="↗️" if delta>0 else "↘️" if delta<0 else "➡️"
+    dart="🏹" if abs(delta)<10 else ("🎯" if delta>0 else "🛑")
+    filled=max(0,min(10,round(confidence/10)))
+    bar="🟩"*filled+"⬛"*(10-filled)
+    state_set(c,key,f"{confidence:.1f}")
+    return f"{dart} **SNIPE {side} {confidence:.0f}%** {bar} {arrow}"
+
+
+def streak_summary(c, asset=None):
+    sql="SELECT asset,timeframe,result,pnl,last_action FROM calls WHERE status='RESOLVED'"
+    args=()
+    if asset:
+        sql+=" AND asset=?"; args=(asset,)
+    rows=c.execute(sql+" ORDER BY id ASC",args).fetchall()
+    wins=sum(1 for r in rows if r["result"]=="WIN")
+    losses=sum(1 for r in rows if r["result"]=="LOSS")
+    flips=sum(1 for r in rows if "FLIP" in str(r["last_action"] or ""))
+    streak=0
+    for r in reversed(rows):
+        if r["result"]=="WIN": streak+=1
+        else: break
+    total=wins+losses
+    rate=(100*wins/total) if total else 0.0
+    return {"wins":wins,"losses":losses,"flips":flips,"streak":streak,"rate":rate,"total":len(rows)}
+
+
+def evaluate_side(c, asset, tf, market, tech, side):
+    """Score UP and DOWN independently; only high-quality, cross-checked signals open paper calls."""
+    mapping=tokens(market); token=mapping.get(side)
+    if not token:
+        return f"**{side}** · NOT CONFIRMED · outcome token unavailable"
+    try: stats=book_stats(token)
+    except Exception as e:
+        return f"**{side}** · NOT CONFIRMED · order book error ({type(e).__name__})"
+    if not stats:
+        return f"**{side}** · NOT CONFIRMED · order book unavailable"
+
+    sign=1 if side=="UP" else -1
+    votes=tech.get("votes",[])
+    aligned=sum(1 for v in votes if int(v)*sign>0)
+    opposed=sum(1 for v in votes if int(v)*sign<0)
+    confidence=round(100*aligned/max(1,len(votes)))
+    signed_imbalance=stats["imbalance"]*sign
+    momentum_ok=(tech["move1"]*sign>0 and tech["move3"]*sign>0)
+    book_ok=signed_imbalance>=0.05
+    second_brain=momentum_ok and book_ok
+    learning=learning_adjustment(c,asset,tf)
+    threshold=max(4,learning["threshold"])
+    reasons=[]
+    if confidence<60: reasons.append("signal below 60%")
+    if aligned<threshold: reasons.append(f"{aligned}/5 aligned votes; need {threshold}/5")
+    if not momentum_ok: reasons.append("short momentum not aligned")
+    if not book_ok: reasons.append("independent book check disagrees")
+    if stats["spread"]>MAX_SPREAD: reasons.append("spread too wide")
+    if stats["depth"]<MIN_DEPTH: reasons.append("book too thin")
+    if not MIN_ASK<=stats["ask"]<=MAX_ASK: reasons.append("contract outside entry band")
+    if learning["pause"]: reasons.append("learning safety pause")
+    day_pnl=c.execute("SELECT COALESCE(SUM(pnl),0) n FROM calls WHERE status='RESOLVED' AND substr(resolved_at,1,10)=?",(now().date().isoformat(),)).fetchone()["n"]
+    if day_pnl<=-DAILY_LOSS_LIMIT: reasons.append("daily paper loss limit")
+    opened=c.execute("SELECT COUNT(*) n FROM calls WHERE status='OPEN'").fetchone()["n"]
+    already=c.execute("SELECT 1 FROM calls WHERE market_id=? AND side=?",(str(market.get("id")),side)).fetchone()
+    if opened>=MAX_OPEN and not already: reasons.append("maximum open paper calls reached")
+
+    if confidence>=60 and (aligned>=3 or momentum_ok or book_ok):
+        status="RISKY" if reasons else "CONFIRMED"
+    else:
+        status="NOT CONFIRMED"
+    if status=="CONFIRMED" and not already:
+        qty=STAKE/stats["ask"]
+        try:
+            c.execute("INSERT INTO calls(market_id,slug,asset,timeframe,side,token_id,entry,stake,qty,remaining_qty,score,features,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (str(market.get("id")),str(market.get("slug","")),asset,tf,side,token,stats["ask"],STAKE,qty,qty,aligned-opposed,
+               json.dumps({"tech":tech,"book":stats,"confidence":confidence,"second_brain":"AGREES"}),iso()))
+            c.commit()
+            reasons=["paper entry opened"]
+        except sqlite3.IntegrityError:
+            reasons=["already paper-tracked this market/side"]
+    elif already and status=="CONFIRMED":
+        reasons=["already paper-tracked this market/side"]
+    meter=snipe_meter(c,asset,tf,side,confidence)
+    brain="AGREES" if second_brain else "DISAGREES"
+    detail="; ".join(reasons[:3]) if reasons else "all entry checks passed"
+    return f"{meter}\n**{status}** · Second Brain: **{brain}** · {detail} · spread {stats['spread']:.3f} · depth {stats['depth']:.0f}"
+
+
 def db():
     c=sqlite3.connect(DB_PATH); c.row_factory=sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
@@ -268,18 +391,24 @@ def manage_open_calls(c, asset, tech):
         except Exception as e: print(f"Position manager {r['id']}: {type(e).__name__}: {e}")
 
 
+
 def dashboard(c, lines):
-    rows=c.execute("SELECT asset,timeframe,pnl FROM calls WHERE status='RESOLVED' ORDER BY id DESC LIMIT 50").fetchall()
-    wins=sum(float(x["pnl"])>0 for x in rows); n=len(rows); pnl=sum(float(x["pnl"]) for x in rows)
-    opens=c.execute("SELECT COUNT(*) n FROM calls WHERE status='OPEN'").fetchone()["n"]
-    desc="\n".join(lines)[:3800] or "No matching active markets found."
-    embed={"title":"POLYMARKET · ADAPTIVE PAPER DESK","description":desc,
+    global_stats=streak_summary(c)
+    rows=c.execute("SELECT DISTINCT asset FROM calls ORDER BY asset").fetchall()
+    per_asset=[]
+    for row in rows:
+        asset=row["asset"]; st=streak_summary(c,asset)
+        per_asset.append(f"**{asset}** {st['wins']}W/{st['losses']}L · {st['rate']:.1f}% · 🔥 {st['streak']} streak · {st['flips']} flips")
+    desc="\n".join(lines)[:3300] or "No matching active markets found."
+    if per_asset: desc+="\n\n**MARKET SCOREBOARD**\n"+"\n".join(per_asset)
+    open_count=c.execute("SELECT COUNT(*) n FROM calls WHERE status='OPEN'").fetchone()["n"]
+    embed={"title":"MULTI-ASSET · PREMIUM PAPER SCANNER","description":desc,
       "color":5793266,"fields":[
-       {"name":"PAPER TRACK RECORD","value":f"{wins}W / {n-wins}L · {100*wins/n:.1f}%" if n else "Building first resolved sample","inline":True},
-       {"name":"REALIZED PAPER P/L","value":f"${pnl:+.2f}","inline":True},
-       {"name":"OPEN PAPER CALLS","value":str(opens),"inline":True}],
-      "footer":{"text":"Paper only · gross P/L before protocol fees · indicators are not calibrated probabilities · Gold reference feed is indicative"},"timestamp":iso()}
-    send("",embed)
+       {"name":"GLOBAL RECORD","value":f"{global_stats['wins']}W / {global_stats['losses']}L · {global_stats['rate']:.1f}%","inline":True},
+       {"name":"CURRENT WIN STREAK","value":f"🔥 {global_stats['streak']}","inline":True},
+       {"name":"FLIPS / OPEN","value":f"{global_stats['flips']} / {open_count}","inline":True}],
+      "footer":{"text":"Paper only · snipe % = directional evidence score, not a calibrated win probability · CONFIRMED means filters passed, not guaranteed outcome"},"timestamp":iso()}
+    send_dashboard(c,embed)
 
 
 def cycle(c):
@@ -291,14 +420,15 @@ def cycle(c):
         manage_open_calls(c,asset,tech)
         for tf in tfs:
             try:
-                m=discover(asset,tf)
-                if not m:
+                market=discover(asset,tf)
+                if not market:
                     lines.append(f"**{asset} {tf}m** · MARKET NOT FOUND · no call"); continue
-                save_observation(c,asset,tf,m,tech)
-                action=maybe_enter(c,asset,tf,m,tech)
+                save_observation(c,asset,tf,market,tech)
+                up=evaluate_side(c,asset,tf,market,tech,"UP")
+                down=evaluate_side(c,asset,tf,market,tech,"DOWN")
                 lr=learning_adjustment(c,asset,tf)
                 wr=f" · recent {lr['win_rate']:.0f}%/{lr['sample']}" if lr["win_rate"] is not None else f" · learning sample {lr['sample']}/12"
-                lines.append(f"**{asset} {tf}m** · **{tech['side']}** ({tech['score']:+d}/5) · RSI {tech['rsi']:.0f} · 1m {tech['move1']:+.3f}% · 3m {tech['move3']:+.3f}%\n{action}{wr}")
+                lines.append(f"**{asset} {tf}m** · reference {tech['side']} ({tech['score']:+d}/5) · RSI {tech['rsi']:.0f} · 1m {tech['move1']:+.3f}% · 3m {tech['move3']:+.3f}%\n{up}\n{down}{wr}")
             except Exception as e:
                 msg=f"**{asset} {tf}m** · SCAN ERROR · {type(e).__name__}: {str(e)[:100]}"; print(msg); lines.append(msg)
     dashboard(c,lines)
